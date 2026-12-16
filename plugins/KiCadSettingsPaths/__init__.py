@@ -266,6 +266,14 @@ class KiCadApp:
             version_tuple = (version_info.major, version_info.minor, version_info.patch)
             self.version_info = KiCadVersionInfo(version_tuple, version_info.full_version)
 
+            # Several KiCad versions may be installed, each with its own settings
+            version_path = (
+                KiCadSettingsPaths.get_default_settings_path()
+                / f"{version_info.major}.{version_info.minor}"
+            )
+            if version_path.is_dir():
+                self.settings_path = version_path
+
             # Project and board information
             self._load_ipc_project_info()
 
@@ -326,7 +334,7 @@ class KiCadApp:
                 doc_type = "Schematic"
             if not docs:
                 logging.debug("IPC: no open PCB or Schematic document found, trying proc scan")
-                project_dir = self._find_project_via_process_args()
+                project_dir = self._find_project_without_editor()
                 if project_dir:
                     self.project_info = KiCadProjectInfo(
                         name=project_dir.name, directory=project_dir
@@ -360,12 +368,45 @@ class KiCadApp:
                 logging.DEBUG if is_expected else logging.WARNING,
                 f"IPC project info unavailable ({e}), trying process scan",
             )
-            project_dir = self._find_project_via_process_args()
+            project_dir = self._find_project_without_editor()
             self.project_info = (
                 KiCadProjectInfo(name=project_dir.name, directory=project_dir)
                 if project_dir
                 else KiCadProjectInfo()
             )
+
+    @staticmethod
+    def _kicad_parent_environment() -> dict[str, str] | None:
+        """Returns the current environment of the KiCad process that started this plugin."""
+        try:
+            import psutil
+
+            for parent in psutil.Process().parents():
+                if Path(parent.name()).stem.lower() in {"kicad", "eeschema", "pcbnew"}:
+                    return dict(parent.environ())
+        except Exception as e:
+            logging.debug(f"Environment of the KiCad process unavailable: {e}")
+        return None
+
+    @classmethod
+    def _find_project_without_editor(cls) -> Path | None:
+        """Finds the project when KiCad reports no open board or schematic.
+
+        KiCad sets KIPRJMOD to the open project and passes it on to plugins. The KiCad
+        process itself is asked first, as the project may have changed since plugin start.
+        """
+        environment = cls._kicad_parent_environment()
+        if environment is None:
+            environment = dict(os.environ)
+
+        value = environment.get("KIPRJMOD")
+        if value:
+            project_dir = Path(value)
+            if any(project_dir.glob("*.kicad_pro")):
+                logging.debug(f"KIPRJMOD: found project {project_dir}")
+                return project_dir
+
+        return cls._find_project_via_process_args()
 
     @staticmethod
     def _find_project_via_process_args() -> Path | None:
@@ -499,7 +540,7 @@ class KiCadApp:
                 project_name = board_filename.stem
 
             if not project_dir:
-                project_dir = self._find_project_via_process_args()
+                project_dir = self._find_project_without_editor()
                 if project_dir:
                     project_name = project_dir.name
                     logging.debug(f"SWIG: no board open, project found via proc: {project_dir}")

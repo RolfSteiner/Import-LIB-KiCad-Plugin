@@ -80,7 +80,7 @@ try:
     from .ConfigHandler import ConfigHandler
     from .FileHandler import FileHandler
     from .impart_gui import impartGUI
-    from .KiCad_Settings import KiCad_Settings
+    from .KiCad_Settings import KiCad_Settings, LibraryCheck, check_library, find_library_prefix
     from .KiCadImport import LibImporter
     from .KiCadSettingsPaths import KiCadApp
     from .single_instance_manager import SingleInstanceManager
@@ -93,7 +93,12 @@ except ImportError as e1:
         from ConfigHandler import ConfigHandler  # type: ignore[import-not-found,no-redef]
         from FileHandler import FileHandler  # type: ignore[import-not-found,no-redef]
         from impart_gui import impartGUI  # type: ignore[import-not-found,no-redef]
-        from KiCad_Settings import KiCad_Settings  # type: ignore[import-not-found,no-redef]
+        from KiCad_Settings import (  # type: ignore[import-not-found,no-redef]
+            KiCad_Settings,
+            LibraryCheck,
+            check_library,
+            find_library_prefix,
+        )
         from KiCadImport import LibImporter  # type: ignore[import-not-found,no-redef]
         from KiCadSettingsPaths import KiCadApp  # type: ignore[import-not-found,no-redef]
         from single_instance_manager import (  # type: ignore[import-not-found,no-redef]
@@ -222,6 +227,7 @@ class ImpartBackend:
         self.overwrite_import = False
         self.compress_models = False
         self.local_lib = False
+        self.files_imported = False
         self.print_buffer = ""
 
         try:
@@ -278,7 +284,8 @@ class ImpartBackend:
             # Convert string to Path for import_all function
             lib_path = Path(lib_file)
             self.importer.compress_models = self.compress_models
-            self.importer.import_all(lib_path, overwrite_if_exists=self.overwrite_import)
+            if self.importer.import_all(lib_path, overwrite_if_exists=self.overwrite_import):
+                self.files_imported = True
 
         except AssertionError as e:
             self.print_to_buffer(f"Assertion Error: {e}")
@@ -290,62 +297,39 @@ class ImpartBackend:
             self.print_to_buffer("")
 
 
-def check_library_import(backend: ImpartBackend, project_dir: str | None) -> str:
-    """Check that KiCad's settings include the imported libraries."""
-    msg = ""
+def open_project_settings(backend: ImpartBackend, project_dir: str | None) -> KiCad_Settings | None:
+    """Return the settings of the KiCad project, if there is a usable one."""
+    if not project_dir or not Path(project_dir).is_dir():
+        return None
+    return KiCad_Settings(project_dir, project_vars=backend.kicad_settings.variables())
 
-    if backend.local_lib:
-        if not project_dir:
-            return "\nLocal library mode enabled but no KiCad project available."
 
-        try:
-            kicad_settings = KiCad_Settings(str(project_dir), path_prefix="${KIPRJMOD}")
-            dest_path = project_dir
-            logging.info("Project-specific library check completed")
-        except Exception as e:
-            logging.error(f"Failed to read project settings: {e}")
-            return "\nCould not read project library settings."
-    else:
-        kicad_settings = backend.kicad_settings
-        dest_path = backend.config.get_DEST_PATH()
-        msg = kicad_settings.check_GlobalVar(dest_path)
+def check_library_import(backend: ImpartBackend, project: KiCad_Settings | None) -> LibraryCheck:
+    """Check that KiCad's library tables include the imported libraries."""
+    if backend.local_lib and not project:
+        return LibraryCheck(
+            "\nLocal library mode enabled but no KiCad project available.", missing=[]
+        )
 
-    libs_to_check = (
+    settings = [project, backend.kicad_settings] if project else [backend.kicad_settings]
+    lib_names = (
         [backend.importer.lib_name]
         if backend.importer.lib_name
         else ImpartBackend.SUPPORTED_LIBRARIES
     )
-    for lib_name in libs_to_check:
-        msg += _check_single_library(kicad_settings, lib_name, dest_path)
-
-    return msg
-
-
-def _check_single_library(
-    kicad_settings: KiCad_Settings,
-    lib_name: str,
-    dest_path: str,
-) -> str:
-    """Check a single library for import."""
-    msg = ""
-
-    # Check for symbol libraries
-    symbol_variants = [
-        f"{lib_name}.kicad_sym",
-        f"{lib_name}_kicad_sym.kicad_sym",
-        f"{lib_name}_old_lib.kicad_sym",
+    results = [
+        check_library(
+            lib_name,
+            dest_path=backend.importer.DEST_PATH,
+            prefix=backend.importer.KICAD_3RD_PARTY_LINK,
+            settings=settings,
+        )
+        for lib_name in lib_names
     ]
-
-    for variant in symbol_variants:
-        if os.path.isfile(os.path.join(dest_path, variant)):
-            msg += kicad_settings.check_symbollib(variant)
-            break
-
-    # Check for footprint libraries
-    if os.path.isdir(os.path.join(dest_path, f"{lib_name}.pretty")):
-        msg += kicad_settings.check_footprintlib(lib_name)
-
-    return msg
+    return LibraryCheck(
+        "".join(result.problems for result in results),
+        [entry for result in results for entry in result.missing],
+    )
 
 
 instance_manager = SingleInstanceManager()  # Create global instance manager
@@ -548,15 +532,19 @@ class ImpartFrontend(impartGUI):
             if dlg.ShowModal() == wx.ID_OK:
                 self._set_project_dir(dlg.GetPath())
 
+    def _detect_project_dir(self) -> None:
+        """Ask KiCad for its project, which may have been opened after plugin start."""
+        self.backend.kicad_app.refresh_project_info()
+        project_dir = self.backend.kicad_app.get_project_dir()
+        if project_dir and project_dir != self.kicad_project:
+            self.kicad_project = project_dir
+            self.project_detected_by_kicad = True
+            self.backend.print_to_buffer(f"KiCad Project: {self.kicad_project}")
+
     def _resolve_project_dir(self) -> str | None:
         """Return the project folder for local mode, asking for it if needed."""
         if not self.kicad_project:
-            # KiCad may have opened a project after plugin start
-            self.backend.kicad_app.refresh_project_info()
-            self.kicad_project = self.backend.kicad_app.get_project_dir()
-            self.project_detected_by_kicad = bool(self.kicad_project)
-            if self.kicad_project:
-                self.backend.print_to_buffer(f"KiCad Project: {self.kicad_project}")
+            self._detect_project_dir()
 
         if self.kicad_project and not Path(self.kicad_project).is_dir():
             self.backend.print_to_buffer(
@@ -775,8 +763,16 @@ class ImpartFrontend(impartGUI):
             self.backend.importer.set_DEST_PATH(Path(project_dir))
             kicad_link = "${KIPRJMOD}"
         else:
-            self.backend.importer.set_DEST_PATH(Path(self.backend.config.get_DEST_PATH()))
-            kicad_link = "${KICAD_3RD_PARTY}"
+            dest_path = Path(self.backend.config.get_DEST_PATH())
+            self.backend.importer.set_DEST_PATH(dest_path)
+            if not self.kicad_project or self.project_detected_by_kicad:
+                self._detect_project_dir()
+            kicad_link = find_library_prefix(
+                dest_path,
+                self.backend.kicad_settings,
+                open_project_settings(self.backend, self.kicad_project),
+            )
+            logging.info(f"KiCad path of {dest_path}: {kicad_link}")
 
         self.backend.importer.KICAD_3RD_PARTY_LINK = kicad_link
         return True
@@ -802,11 +798,53 @@ class ImpartFrontend(impartGUI):
         self._check_and_show_library_warnings()
 
     def _check_and_show_library_warnings(self) -> None:
-        """Check library settings and show warnings if needed."""
-        msg = check_library_import(self.backend, self.kicad_project)
+        """Check the library settings, offer to add missing entries and report the rest."""
+        project = open_project_settings(self.backend, self.kicad_project)
+        check = check_library_import(self.backend, project)
 
-        if msg:
-            self._show_library_warning(msg)
+        if check.missing and project and self._confirm_adding_libraries(check, project):
+            for entry in check.missing:
+                try:
+                    project.add_library_entry(entry)
+                    self.backend.print_to_buffer(f"Added to {entry.table}: {entry.name}")
+                except Exception as e:
+                    logging.exception(f"Failed to add {entry.name} to {entry.table}")
+                    self.backend.print_to_buffer(f"Could not add {entry.name}: {e}")
+            check = check_library_import(self.backend, project)
+
+        message = check.message()
+        if check.missing and not project:
+            message = (
+                "\nNo open KiCad project was detected, so its library tables could not be "
+                "checked. Open the project in KiCad and import again.\n" + message
+            )
+        if message:
+            self._show_library_warning(message)
+
+        if self.backend.files_imported:
+            self.backend.files_imported = False
+            self.backend.print_to_buffer(
+                "If KiCad is already open, reopen the project to see the new parts."
+            )
+
+    def _confirm_adding_libraries(self, check: LibraryCheck, project: KiCad_Settings) -> bool:
+        """Ask whether the missing entries may be added to the project's library tables."""
+        entries = "".join(
+            f"\n  {entry.table}: {entry.name} -> {entry.uri}" for entry in check.missing
+        )
+        dlg = wx.MessageDialog(
+            self,
+            "KiCad does not know these libraries yet, so their parts cannot be used:\n"
+            f"{entries}\n\n"
+            f"Add them to the project {project.SettingPath}?\n"
+            "A backup of each changed library table is kept.",
+            "Add to project libraries?",
+            wx.YES_NO | wx.ICON_QUESTION,
+        )
+        try:
+            return bool(dlg.ShowModal() == wx.ID_YES)
+        finally:
+            dlg.Destroy()
 
     def _show_library_warning(self, msg: str) -> None:
         """Show library configuration warning dialog."""
@@ -936,6 +974,7 @@ class ImpartFrontend(impartGUI):
                 )
                 self.backend.print_to_buffer("")
                 logging.info(f"Successfully imported EasyEDA component {component_id}")
+                self.backend.files_imported = True
                 imported += 1
 
         except (RuntimeError, ValueError) as e:

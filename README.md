@@ -44,9 +44,22 @@ Provided that the paths have been [added correctly in KiCad](#including-the-impo
 
 ## Including the imported libraries in KiCad
 
-⚠️ **IMPORTANT:** The library paths must be added to KiCad manually. The plugin checks this configuration and lists missing entries, but never changes KiCad's settings itself.
+KiCad only shows imported parts if their libraries are listed in its library tables. After each import, the plugin checks this in the tables of the open project and in the global ones.
 
-**Step 1: Configure Environment Variable**
+**For one project:** If entries are missing, the plugin offers to add them to the open project's `sym-lib-table` and `fp-lib-table`. The previous version of each changed table is kept as `*.impart.bak`. Reopen the project afterwards.
+
+**For all projects:** Add the libraries globally as described in the following steps. The plugin never changes KiCad's global settings itself.
+
+The plugin refers to the **Library save location** by the first of these paths that applies:
+
+1. `${KICAD_3RD_PARTY}`, if this variable points to the folder
+2. the path already used for the folder in the project's or global library tables, e.g. `${KIPRJMOD}/../libs`
+3. a path relative to the project (`${KIPRJMOD}/...`), if the folder is inside the project or its Git repository
+4. the absolute path of the folder
+
+With **Save local, in the project folder**, it is always `${KIPRJMOD}`.
+
+**Step 1: Configure Environment Variable (optional, recommended for global libraries)**
 
 **Preferences** -> **Configure paths** -> **Environment Variables** -> Add the following entry
 
