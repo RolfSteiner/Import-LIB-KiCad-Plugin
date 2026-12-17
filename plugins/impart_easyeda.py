@@ -44,10 +44,10 @@ from easyeda2kicad.kicad.export_kicad_footprint import (  # noqa: E402
 from easyeda2kicad.kicad.export_kicad_symbol import ExporterSymbolKicad  # noqa: E402
 
 try:
-    from .atomic_file import atomic_write
+    from .atomic_file import atomic_write, to_lf
     from .symbol_library import FILE_SUFFIX, SymbolFolder, find_symbol_library, read_library
 except ImportError:
-    from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
+    from atomic_file import atomic_write, to_lf  # type: ignore[import-not-found,no-redef]
     from symbol_library import (  # type: ignore[import-not-found,no-redef]
         FILE_SUFFIX,
         SymbolFolder,
@@ -77,6 +77,7 @@ class ImportConfig:
     lib_var: str = "${EASYEDA2KICAD}"
     prefer_step: bool = False
     compress_models: bool = False
+    force_lf: bool = False  # for team libraries, whose files KiCad writes with LF
 
 
 class EasyEDAImporter:
@@ -136,6 +137,8 @@ class EasyEDAImporter:
                     overwrite=self.config.overwrite,
                 )
                 saved_to = self.symbol_lib_path.name if saved else None
+                if saved and self.config.force_lf:
+                    to_lf(self.symbol_lib_path)
             else:
                 saved_to = self._save_to_folder(exporter)
 
@@ -176,6 +179,8 @@ class EasyEDAImporter:
                 model_3d_path=model_3d_path,
                 model_3d_extension=model_ext,
             )
+            if self.config.force_lf:
+                to_lf(footprint_file)
             self._print(f"Created footprint: {footprint_file.name} -> {self.footprint_dir.name}")
             return footprint_file
 
@@ -238,6 +243,8 @@ class EasyEDAImporter:
                 step = gz_path
 
             if wrl:
+                if self.config.force_lf:
+                    to_lf(wrl)
                 self._print(f"Created 3D model (WRL): {wrl.name} -> {self.model_dir.name}")
             if step:
                 self._print(f"Created 3D model (STEP): {step.name} -> {self.model_dir.name}")

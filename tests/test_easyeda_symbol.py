@@ -68,3 +68,51 @@ def test_folder_respects_overwrite(tmp_path: Path) -> None:
 def test_single_file_library_is_still_supported(tmp_path: Path) -> None:
     assert save(tmp_path) == (True, "Saved symbol: NEW -> EasyEDA.kicad_sym")
     assert (tmp_path / "EasyEDA.kicad_sym").is_file()
+
+
+def test_force_lf_converts_a_single_file_library(tmp_path: Path) -> None:
+    importer = EasyEDAImporter(ImportConfig(tmp_path, force_lf=True), lambda message: None)
+    importer.symbol_lib_path.write_bytes(b'(kicad_symbol_lib\r\n  (symbol "OLD")\r\n)\r\n')
+
+    assert importer._import_symbol({})[0]
+    assert b"\r" not in importer.symbol_lib_path.read_bytes()
+
+
+def test_force_lf_converts_footprint_and_wrl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FootprintExporter:
+        def __init__(self, footprint: Any) -> None:
+            pass
+
+        def export(self, footprint_full_path: str, model_3d_path: str, **_: Any) -> None:
+            Path(footprint_full_path).write_bytes(f'(model "{model_3d_path}/a.wrl")\r\n'.encode())
+
+    class ModelExporter:
+        def __init__(self, model_3d: Any) -> None:
+            self.output = SimpleNamespace(name="a")
+
+        def export(self, output_dir: str, overwrite: bool) -> bool:
+            Path(output_dir, "a.wrl").write_bytes(b"#VRML\r\n")
+            return True
+
+    monkeypatch.setattr(impart_easyeda, "ExporterFootprintKicad", FootprintExporter)
+    monkeypatch.setattr(impart_easyeda, "Exporter3dModelKicad", ModelExporter)
+    monkeypatch.setattr(
+        impart_easyeda,
+        "Easyeda3dModelImporter",
+        lambda **_: SimpleNamespace(output=object()),
+    )
+    config = ImportConfig(tmp_path, force_lf=True, lib_var="${KICAD_TEAM_LIBRARIES}/parts")
+    importer = EasyEDAImporter(config, lambda message: None)
+    importer._ensure_directories()
+
+    footprint = importer._import_footprint(SimpleNamespace(info=SimpleNamespace(name="FP")))
+    wrl, _ = importer._import_3d_model({})
+
+    assert footprint is not None and wrl is not None
+    assert (
+        footprint.read_bytes()
+        == b'(model "${KICAD_TEAM_LIBRARIES}/parts/EasyEDA.3dshapes/a.wrl")\n'
+    )
+    assert wrl.read_bytes() == b"#VRML\n"

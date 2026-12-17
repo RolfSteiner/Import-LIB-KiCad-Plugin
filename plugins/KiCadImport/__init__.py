@@ -36,11 +36,11 @@ except ImportError:
 
 
 try:
-    from ..atomic_file import atomic_write
+    from ..atomic_file import atomic_write, to_lf
     from ..kicad_cli import KicadCli
     from ..symbol_library import FILE_SUFFIX, SymbolFolder, find_symbol_library, read_library
 except ImportError:
-    from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
+    from atomic_file import atomic_write, to_lf  # type: ignore[import-not-found,no-redef]
     from kicad_cli import KicadCli  # type: ignore[import-not-found,no-redef]
     from symbol_library import (  # type: ignore[import-not-found,no-redef]
         FILE_SUFFIX,
@@ -99,6 +99,7 @@ class LibImporter:
         self.footprint_parser = FootprintModelParser()
         self.lib_name = lib_name
         self.compress_models = compress_models
+        self.force_lf = False  # for team libraries, whose files KiCad writes with LF
 
     def _reset_import_state(self) -> None:
         self.lib_skipped = False
@@ -459,6 +460,10 @@ class LibImporter:
         else:
             shutil.copyfile(model_path, dest)
 
+    def _copy_footprint(self, source: Path, dest: str) -> None:
+        data = source.read_bytes()
+        Path(dest).write_bytes(data.replace(b"\r\n", b"\n") if self.force_lf else data)
+
     @staticmethod
     def _write_symbol_lib(symbol_lib: SymbolLib, path: str) -> None:
         symbol_lib.to_file(path, encoding="utf-8")
@@ -500,6 +505,8 @@ class LibImporter:
             self._prepare_target(library, backups)
             atomic_write(str(library), lambda tmp: self._write_symbol_lib(existing_lib, tmp))
             self._upgrade_symbol_lib(library)
+            if self.force_lf:
+                to_lf(library)
         else:
             symbol_folder = SymbolFolder(library)
             symbol_exists = symbol_name in symbol_folder
@@ -570,7 +577,7 @@ class LibImporter:
                 else:
                     self._prepare_target(footprint_file, backups)
                     atomic_write(
-                        str(footprint_file), lambda tmp: shutil.copyfile(footprint_path, tmp)
+                        str(footprint_file), lambda tmp: self._copy_footprint(footprint_path, tmp)
                     )
                     success_items.append(f"saved footprint {footprint_file.stem}")
                     self.print(f"Saved footprint {footprint_file.stem}")

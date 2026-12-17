@@ -12,7 +12,7 @@ import os
 import socket
 import sys
 from pathlib import Path
-from threading import Thread
+from threading import RLock, Thread
 from time import sleep
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -84,6 +84,13 @@ try:
     from .KiCadImport import LibImporter, use_kicad_cli
     from .KiCadSettingsPaths import KiCadApp
     from .single_instance_manager import SingleInstanceManager
+    from .team_library import (
+        TeamLibrary,
+        TeamLink,
+        check_team_library,
+        find_team_link,
+        resolve_destination,
+    )
 
     logging.info("Successfully imported all local modules using relative imports")
 
@@ -106,6 +113,13 @@ except ImportError as e1:
         from KiCadSettingsPaths import KiCadApp  # type: ignore[import-not-found,no-redef]
         from single_instance_manager import (  # type: ignore[import-not-found,no-redef]
             SingleInstanceManager,
+        )
+        from team_library import (  # type: ignore[import-not-found,no-redef]
+            TeamLibrary,
+            TeamLink,
+            check_team_library,
+            find_team_link,
+            resolve_destination,
         )
 
         logging.info("Successfully imported all local modules using absolute imports")
@@ -231,11 +245,14 @@ class ImpartBackend:
             raise
 
         self.run_thread = False
+        self.import_lock = RLock()  # the destination must not change within a file
         self.auto_import = False
         self.overwrite_import = False
         self.compress_models = False
         self.local_lib = False
+        self.team_library: TeamLibrary | None = None
         self.files_imported = False
+        self.imported_into: set[str | None] = set()  # team libraries, None: other folders
         self.print_buffer = ""
 
         try:
@@ -268,6 +285,12 @@ class ImpartBackend:
         for text in args:
             self.print_buffer += str(text) + "\n"
 
+    def note_import(self) -> None:
+        """Remember that files were imported, and where."""
+        self.files_imported = True
+        name = self.team_library.name if self.team_library else None
+        self.imported_into = self.imported_into | {name}
+
     def find_and_import_new_files(self) -> None:
         """Monitor directory for new files and import them."""
         src_path = self.config.get_SRC_PATH()
@@ -291,9 +314,10 @@ class ImpartBackend:
         try:
             # Convert string to Path for import_all function
             lib_path = Path(lib_file)
-            self.importer.compress_models = self.compress_models
-            if self.importer.import_all(lib_path, overwrite_if_exists=self.overwrite_import):
-                self.files_imported = True
+            with self.import_lock:
+                self.importer.compress_models = self.compress_models
+                if self.importer.import_all(lib_path, overwrite_if_exists=self.overwrite_import):
+                    self.note_import()
 
         except AssertionError as e:
             self.print_to_buffer(f"Assertion Error: {e}")
@@ -319,12 +343,15 @@ def check_library_import(backend: ImpartBackend, project: KiCad_Settings | None)
             "\nLocal library mode enabled but no KiCad project available.", missing=[]
         )
 
-    settings = [project, backend.kicad_settings] if project else [backend.kicad_settings]
     lib_names = (
         [backend.importer.lib_name]
         if backend.importer.lib_name
         else ImpartBackend.SUPPORTED_LIBRARIES
     )
+    if backend.team_library:  # KiCad manages the library tables of team libraries
+        return LibraryCheck(check_team_library(backend.team_library, lib_names), missing=[])
+
+    settings = [project, backend.kicad_settings] if project else [backend.kicad_settings]
     results = [
         check_library(
             lib_name,
@@ -385,6 +412,9 @@ class ImpartFrontend(impartGUI):
             logging.warning(f"Could not set window icon: {e}")
 
         self.backend = create_backend_handler()
+        self.team_link = TeamLink()
+        self._last_destination: tuple[str, str] | None = None
+        self._last_note = ""
         self.thread: PluginThread | None = None
         self.search_dialog: SearchDialog | None = None
 
@@ -411,6 +441,7 @@ class ImpartFrontend(impartGUI):
         self.backend.auto_import = auto_import
         self.backend.overwrite_import = overwrite_import
         self.backend.local_lib = local_lib
+        self.team_link = self._team_link()
         self._update_library_picker()
 
         single_lib = self.backend.config.get_value("single_lib") == "True"
@@ -479,6 +510,7 @@ class ImpartFrontend(impartGUI):
         """Print initial source and destination paths."""
         src_path = self.backend.config.get_SRC_PATH()
         lib_mode, dest_path = self._destination_info()
+        self._last_destination = (lib_mode, dest_path)
 
         self.backend.print_to_buffer(f"Library Mode: {lib_mode}")
         if self.kicad_project:
@@ -491,6 +523,7 @@ class ImpartFrontend(impartGUI):
         """Print path change information."""
         if change_type == "library_mode":
             lib_mode, dest_path = self._destination_info()
+            self._last_destination = (lib_mode, dest_path)
             self.backend.print_to_buffer(f"New Library Mode: {lib_mode}")
             self.backend.print_to_buffer(f"New Destination Directory: {dest_path}")
         elif change_type == "source":
@@ -501,6 +534,12 @@ class ImpartFrontend(impartGUI):
     def _destination_info(self) -> tuple[str, str]:
         """Return the active library mode and destination."""
         if not self.backend.local_lib:
+            if self.team_link.library:
+                return f"Team Library '{self.team_link.library.name}'", str(
+                    self.team_link.library.path
+                )
+            if self.team_link.problem:
+                return "Team Library (not usable)", "nothing is imported until this is solved"
             return "Global Library", self.backend.config.get_DEST_PATH()
         if not self.kicad_project:
             return "Local Project Library", "no KiCad project detected - select the project folder"
@@ -511,7 +550,19 @@ class ImpartFrontend(impartGUI):
     def _update_library_picker(self) -> None:
         """Update the destination picker's path and editability."""
         picker = self.m_dirPicker_librarypath
-        if self.backend.local_lib:
+        team = None if self.backend.local_lib else self.team_link.library
+        self.m_staticText_librarypath.SetLabel(
+            "Library save location (team library):" if team else "Library save location:"
+        )
+        if team:
+            picker.SetPath(str(team.path))
+            picker.Enable(False)
+            picker.SetToolTip(
+                f"Local copy of the team library '{team.name}', linked by the project. "
+                "KiCad manages this folder. Tick 'Save local' to import into the project "
+                "folder instead."
+            )
+        elif self.backend.local_lib:
             picker.SetPath(self.kicad_project or "")
             picker.Enable(not self.project_detected_by_kicad)
             picker.SetToolTip("KiCad project folder")
@@ -519,6 +570,7 @@ class ImpartFrontend(impartGUI):
             picker.SetPath(self.backend.config.get_DEST_PATH())
             picker.Enable(True)
             picker.SetToolTip("Global library folder")
+        self.Layout()
 
     def _set_project_dir(self, path: str) -> None:
         """Use a manually selected folder as the project folder."""
@@ -548,6 +600,24 @@ class ImpartFrontend(impartGUI):
             self.kicad_project = project_dir
             self.project_detected_by_kicad = True
             self.backend.print_to_buffer(f"KiCad Project: {self.kicad_project}")
+
+    def _team_link(self) -> TeamLink:
+        """Find the team library that the project links; a failure never stops an import."""
+        try:
+            settings = self.backend.kicad_settings
+            variables = {**settings.variables(), **(KiCadApp._kicad_parent_environment() or {})}
+            name = self.backend.kicad_app.project_name if self.project_detected_by_kicad else None
+            return find_team_link(
+                self.kicad_project,
+                name,
+                variables,
+                Path(settings.SettingPath).name,
+                Path(settings.SettingPath),
+            )
+        except Exception as e:
+            logging.exception("Team library check failed")
+            self.backend.print_to_buffer(f"The team library setup could not be checked: {e}")
+            return TeamLink()
 
     def _resolve_project_dir(self) -> str | None:
         """Return the project folder for local mode, asking for it if needed."""
@@ -597,6 +667,8 @@ class ImpartFrontend(impartGUI):
         if self.backend.local_lib and not old_local_lib:
             self._resolve_project_dir()
         else:
+            if not self.backend.local_lib:
+                self.team_link = self._team_link()
             self._update_library_picker()
 
         # Print change information
@@ -765,24 +837,50 @@ class ImpartFrontend(impartGUI):
         self._save_settings()
 
         if self.backend.local_lib:
-            project_dir = self._resolve_project_dir()
-            if not project_dir:
+            if not self._resolve_project_dir():
                 return False
-            self.backend.importer.set_DEST_PATH(Path(project_dir))
-            kicad_link = "${KIPRJMOD}"
         else:
-            dest_path = Path(self.backend.config.get_DEST_PATH())
-            self.backend.importer.set_DEST_PATH(dest_path)
-            if not self.kicad_project or self.project_detected_by_kicad:
-                self._detect_project_dir()
+            self._detect_project_dir()  # a project that KiCad reports wins over a chosen folder
+            self.team_link = self._team_link()
+            if self.team_link.note != self._last_note:
+                self._last_note = self.team_link.note
+                if self.team_link.note:
+                    self.backend.print_to_buffer(self.team_link.note)
+
+        destination = resolve_destination(
+            self.backend.local_lib,
+            self.kicad_project,
+            self.team_link,
+            self.backend.config.get_DEST_PATH(),
+        )
+        self._update_library_picker()
+        if destination.error or destination.path is None:
+            message = f"{destination.error} Nothing was imported."
+            if self.backend.run_thread:
+                self._stop_import()
+                message += " Automatic import was stopped."
+            self.backend.print_to_buffer(message)
+            return False
+
+        kicad_link = destination.prefix
+        if kicad_link is None:
             kicad_link = find_library_prefix(
-                dest_path,
+                destination.path,
                 self.backend.kicad_settings,
                 open_project_settings(self.backend, self.kicad_project),
+                team_root=self.team_link.root,
             )
-            logging.info(f"KiCad path of {dest_path}: {kicad_link}")
+            logging.info(f"KiCad path of {destination.path}: {kicad_link}")
 
-        self.backend.importer.KICAD_3RD_PARTY_LINK = kicad_link
+        # All at once, so that a running automatic import never sees a half-changed state
+        importer = self.backend.importer
+        with self.backend.import_lock:
+            importer.force_lf = destination.library is not None
+            importer.set_DEST_PATH(destination.path)
+            importer.KICAD_3RD_PARTY_LINK = kicad_link
+            self.backend.team_library = destination.library
+        if self._destination_info() != self._last_destination:
+            self._print_path_change("library_mode")
         return True
 
     def _stop_import(self) -> None:
@@ -830,10 +928,20 @@ class ImpartFrontend(impartGUI):
             self._show_library_warning(message)
 
         if self.backend.files_imported:
+            imported_into = self.backend.imported_into
             self.backend.files_imported = False
-            self.backend.print_to_buffer(
-                "If KiCad is already open, reopen the project to see the new parts."
-            )
+            self.backend.imported_into = set()
+            for name in sorted(n for n in imported_into if n):
+                self.backend.print_to_buffer(
+                    f"Imported into your local copy of the team library '{name}'. The changes "
+                    "stay on this computer until you check them in with 'Check In Team Library "
+                    "Changes...' in KiCad. New 3D model files may be left out of the check-in: "
+                    "make sure the files in the .3dshapes folders are included."
+                )
+            if None in imported_into:
+                self.backend.print_to_buffer(
+                    "If KiCad is already open, reopen the project to see the new parts."
+                )
 
     def _confirm_adding_libraries(self, check: LibraryCheck, project: KiCad_Settings) -> bool:
         """Ask whether the missing entries may be added to the project's library tables."""
@@ -882,6 +990,8 @@ class ImpartFrontend(impartGUI):
         if self.backend.local_lib:
             if new_dest and new_dest != self.kicad_project:
                 self._set_project_dir(new_dest)
+        elif self.team_link.library:
+            pass  # the picker shows the team library, not the global destination
         elif new_dest and new_dest != self.backend.config.get_DEST_PATH():
             self.backend.config.set_DEST_PATH(new_dest)
             self.backend.folder_handler.known_files = set()
@@ -963,6 +1073,7 @@ class ImpartFrontend(impartGUI):
             overwrite=self.m_overwrite.IsChecked(),
             lib_var=self.backend.importer.KICAD_3RD_PARTY_LINK,
             compress_models=self.m_checkBoxCompressModels.IsChecked(),
+            force_lf=self.backend.importer.force_lf,
         )
 
         try:
@@ -982,7 +1093,7 @@ class ImpartFrontend(impartGUI):
                 )
                 self.backend.print_to_buffer("")
                 logging.info(f"Successfully imported EasyEDA component {component_id}")
-                self.backend.files_imported = True
+                self.backend.note_import()
                 imported += 1
 
         except (RuntimeError, ValueError) as e:

@@ -19,6 +19,7 @@ from kiutils.libraries import Library, LibTable  # noqa: E402
 try:
     from ..atomic_file import atomic_write
     from ..symbol_library import FILE_SUFFIX, FOLDER_SUFFIX, find_symbol_library
+    from ..team_library import TEAM_VAR
 except ImportError:
     from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
     from symbol_library import (  # type: ignore[import-not-found,no-redef]
@@ -26,6 +27,7 @@ except ImportError:
         FOLDER_SUFFIX,
         find_symbol_library,
     )
+    from team_library import TEAM_VAR  # type: ignore[import-not-found,no-redef]
 
 README_SETUP_URL = (
     "github.com/Steffen-W/Import-LIB-KiCad-Plugin#including-the-imported-libraries-in-kicad"
@@ -264,9 +266,15 @@ def _repository_root(folder: Path) -> Path | None:
 
 
 def find_library_prefix(
-    dest_path: str | Path, settings: KiCad_Settings, project: KiCad_Settings | None
+    dest_path: str | Path,
+    settings: KiCad_Settings,
+    project: KiCad_Settings | None,
+    team_root: Path | None = None,
 ) -> str:
-    """Return a path to `dest_path` that KiCad can resolve, as portable as possible."""
+    """Return a path to `dest_path` that KiCad can resolve, as portable as possible.
+
+    `team_root` is the folder with the local copies of team libraries, if there is one.
+    """
     global_path = settings.variables().get(GLOBAL_VAR)
     if global_path and same_path(global_path, dest_path):
         return f"${{{GLOBAL_VAR}}}"
@@ -281,6 +289,10 @@ def find_library_prefix(
         if _is_within(dest_path, _repository_root(project_dir) or project_dir):
             relative = Path(os.path.relpath(dest_path, project_dir)).as_posix()
             return "${KIPRJMOD}" if relative == "." else f"${{KIPRJMOD}}/{relative}"
+
+    if team_root and _is_within(dest_path, team_root) and not same_path(dest_path, team_root):
+        relative = Path(os.path.relpath(dest_path, team_root)).as_posix()
+        return f"${{{TEAM_VAR}}}/{relative}"
 
     return Path(os.path.abspath(dest_path)).as_posix()
 

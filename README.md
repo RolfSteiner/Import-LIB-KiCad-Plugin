@@ -105,6 +105,17 @@ With **Save local, in the project folder**, it is always `${KIPRJMOD}`.
 
 After adding the library paths, **restart KiCad** to ensure all settings are properly loaded.
 
+## Team libraries (Design Workspace)
+
+If the open project links a team library (KiCad's Design Workspace) and KiCad has made a local copy of it, imports go into that copy automatically. The saved **Library save location** is not changed, and the window shows the team library instead. Model paths are written as `${KICAD_TEAM_LIBRARIES}/<copy>/<library>.3dshapes/...`, so they work on every computer, and files are written with LF line endings like KiCad does.
+
+- **Save local, in the project folder** still imports into the project folder instead.
+- The plugin never commits, syncs or changes KiCad's team library files, project files or library tables. The changes stay on your computer until you check them in with **Check In Team Library Changes...** in KiCad. New 3D model files may be left out of the check-in, so make sure the files in the `.3dshapes` folders are included.
+- If the library has no local copy, is pinned to a version, or uses a name prefix, nothing is imported and the window says why. Tick **Save local** to import into the project folder.
+- If KiCad does not find the copies, set the path `KICAD_TEAM_LIBRARIES` in KiCad's Configure Paths.
+- KiCad may list a library that the import creates for the first time only after the check-in.
+- Without team libraries (or in KiCad 8 and 9) nothing changes.
+
 ## Standalone GUI
 
 The import window also runs without the PCB Editor or without KiCad. It needs Python 3 with wxPython (`pip install wxPython`):

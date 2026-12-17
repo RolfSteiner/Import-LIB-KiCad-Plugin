@@ -25,6 +25,7 @@ import os
 import stat
 import tempfile
 from contextlib import suppress
+from pathlib import Path
 from typing import Callable
 
 
@@ -102,3 +103,10 @@ def atomic_write_text(path: str, content: str, encoding: str = "utf-8") -> None:
             os.fsync(f.fileno())
 
     atomic_write(path, _write)
+
+
+def to_lf(path: str | Path) -> None:
+    """Convert the line endings of the text file `path` to LF, if it has any CRLF."""
+    data = Path(path).read_bytes()
+    if b"\r\n" in data:
+        atomic_write(str(path), lambda tmp: Path(tmp).write_bytes(data.replace(b"\r\n", b"\n")))
