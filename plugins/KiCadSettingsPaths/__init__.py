@@ -586,6 +586,17 @@ class KiCadApp:
         """Returns the directory of the current KiCad project."""
         return self.project_dir
 
+    def get_kicad_cli(self) -> str | None:
+        """Returns the path of the connected KiCad's kicad-cli, if KiCad can tell it."""
+        if self.connection_type != "IPC" or not self.kicad_ipc:
+            return None
+        try:
+            path = self.kicad_ipc.get_kicad_binary_path("kicad-cli")
+        except Exception as e:
+            logging.debug(f"KiCad did not report the path of kicad-cli: {e}")
+            return None
+        return str(path) if path and Path(path).is_file() else None
+
     def path_settings(self) -> str:
         """Returns the settings path as string."""
         return str(self.settings_path)

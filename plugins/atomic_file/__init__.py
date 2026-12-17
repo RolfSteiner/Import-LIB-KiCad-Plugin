@@ -54,7 +54,10 @@ def atomic_write(path: str, write_fn: Callable[[str], object]) -> None:
     is removed and the original `path` is left untouched.
     """
     directory = os.path.dirname(path) or "."
-    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=os.path.basename(path))
+    # The suffix keeps KiCad from loading the temp file as part of a library folder
+    fd, tmp_path = tempfile.mkstemp(
+        dir=directory, prefix=f".tmp-{os.path.basename(path)}-", suffix=".tmp"
+    )
     os.close(fd)
     try:
         write_fn(tmp_path)

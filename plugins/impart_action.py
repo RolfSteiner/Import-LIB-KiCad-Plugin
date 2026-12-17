@@ -81,7 +81,7 @@ try:
     from .FileHandler import FileHandler
     from .impart_gui import impartGUI
     from .KiCad_Settings import KiCad_Settings, LibraryCheck, check_library, find_library_prefix
-    from .KiCadImport import LibImporter
+    from .KiCadImport import LibImporter, use_kicad_cli
     from .KiCadSettingsPaths import KiCadApp
     from .single_instance_manager import SingleInstanceManager
 
@@ -99,7 +99,10 @@ except ImportError as e1:
             check_library,
             find_library_prefix,
         )
-        from KiCadImport import LibImporter  # type: ignore[import-not-found,no-redef]
+        from KiCadImport import (  # type: ignore[import-not-found,no-redef]
+            LibImporter,
+            use_kicad_cli,
+        )
         from KiCadSettingsPaths import KiCadApp  # type: ignore[import-not-found,no-redef]
         from single_instance_manager import (  # type: ignore[import-not-found,no-redef]
             SingleInstanceManager,
@@ -210,6 +213,11 @@ class ImpartBackend:
             self.folder_handler = FileHandler(
                 ".", min_size=1_000, max_size=50_000_000, file_extension=".zip"
             )
+
+            # Several KiCad versions may be installed; an older one cannot read newer files
+            kicad_cli = self.kicad_app.get_kicad_cli()
+            if kicad_cli:
+                use_kicad_cli(kicad_cli)
 
             self.importer = LibImporter()
             # Create a wrapper function that matches the expected signature

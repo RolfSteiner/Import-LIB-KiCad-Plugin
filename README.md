@@ -38,7 +38,13 @@ The libraries to import must be located in the folder specified as **Folder of t
 
 **New:** You can also drag and drop ZIP files directly into the text area for instant import without setting up folder monitoring.
 
-By default, each source gets its own library (e.g. `Samacsys.kicad_sym`, `Snapeda.kicad_sym`). Enable **single lib name** and enter a name to merge all imports into one library file instead.
+By default, each source gets its own library (e.g. `Samacsys.kicad_sym`, `Snapeda.kicad_sym`). Enable **single lib name** and enter a name to merge all imports into one library instead.
+
+**One file per symbol:** KiCad 10 and newer can also use a folder as symbol library, e.g. `Samacsys.kicad_symdir`, with one `.kicad_sym` file per symbol. The plugin picks the format for each library:
+
+1. If the `.kicad_symdir` folder exists, symbols are imported into it, even if there is also a `.kicad_sym` file of the same name.
+2. If only the `.kicad_sym` file exists, it is used. Existing libraries are never converted.
+3. A new library becomes a folder if the **Library save location** already contains a `.kicad_symdir` folder, and a single file otherwise.
 
 Provided that the paths have been [added correctly in KiCad](#including-the-imported-libraries-in-kicad), the parts can be used immediately in KiCad. If the libraries have not been imported correctly, a warning will indicate this.
 

@@ -317,3 +317,34 @@ def test_settings_reject_non_directory_path(tmp_path: Path, name: str) -> None:
     (tmp_path / "file").write_text("")
     with pytest.raises(NotADirectoryError):
         KiCad_Settings(str(tmp_path / name))
+
+
+@pytest.fixture
+def folder_libs(libs: Path) -> Path:
+    (libs / "Snapeda.kicad_symdir").mkdir()
+    return libs
+
+
+def test_missing_symbol_folder_is_offered(
+    folder_libs: Path, settings: KiCad_Settings, project: KiCad_Settings
+) -> None:
+    result = check(folder_libs, "${KIPRJMOD}/../libs", project, settings)
+
+    uri = "${KIPRJMOD}/../libs/Snapeda.kicad_symdir"
+    assert result.missing[0] == MissingLibrary("sym-lib-table", "Snapeda", uri)
+
+    for entry in result.missing:
+        project.add_library_entry(entry)
+    assert check(folder_libs, "irrelevant", project, settings).message() == ""
+
+
+def test_entry_for_replaced_single_file_is_reported(
+    folder_libs: Path, settings: KiCad_Settings, project: KiCad_Settings
+) -> None:
+    write_tables(project, "${KIPRJMOD}/../libs")
+
+    result = check(folder_libs, "${KIPRJMOD}/../libs", project, settings)
+
+    assert result.missing == []
+    assert "still points to the single file" in result.problems
+    assert "${KIPRJMOD}/../libs/Snapeda.kicad_symdir" in result.problems

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import tempfile
 import zipfile
@@ -11,6 +12,7 @@ import pytest
 from kiutils.symbol import SymbolLib
 
 from plugins import KiCadImport
+from plugins.kicad_cli import CommandResult
 from plugins.KiCadImport import LibImporter, find_in_zip
 from plugins.KiCadImport.footprint_model_parser import FootprintModelParser
 
@@ -298,3 +300,117 @@ def test_import_state_is_reset_per_import(importer: LibImporter, make_zip: MakeZ
     assert importer.import_all(archive) == ("OK",)
 
     assert not (importer.lib_skipped or importer.footprint_skipped or importer.model_skipped)
+
+
+DERIVED_LIB = SYMBOL_LIB.rstrip()[:-1] + (
+    '  (symbol "CHILD" (extends "PART")\n'
+    '    (property "Value" "CHILD" (at 0 0 0) (effects (font (size 1.27 1.27))))\n'
+    "  )\n)\n"
+)
+
+
+@pytest.fixture
+def symbol_folder(importer: LibImporter) -> Path:
+    folder = importer.DEST_PATH / "Snapeda.kicad_symdir"
+    folder.mkdir(parents=True)
+    (folder / "OTHER.kicad_sym").write_bytes(SYMBOL_LIB.replace("PART", "OTHER").encode())
+    return folder
+
+
+def files(folder: Path) -> dict[str, bytes]:
+    return {path.name: path.read_bytes() for path in folder.iterdir()}
+
+
+def test_import_into_symbol_folder(
+    importer: LibImporter, make_zip: MakeZip, symbol_folder: Path
+) -> None:
+    other = files(symbol_folder)
+    archive = make_zip({"PART.kicad_sym": SYMBOL_LIB, "foo.kicad_mod": footprint("bar")})
+
+    assert importer.import_all(archive) == ("OK",)
+
+    saved = files(symbol_folder)
+    assert b'"Snapeda:bar"' in saved.pop("PART.kicad_sym")
+    assert saved == other
+    assert not (importer.DEST_PATH / "Snapeda.kicad_sym").exists()
+
+
+def test_new_library_follows_format_of_other_libraries(
+    importer: LibImporter, make_zip: MakeZip
+) -> None:
+    (importer.DEST_PATH / "EasyEDA.kicad_symdir").mkdir(parents=True)
+
+    assert importer.import_all(make_zip({"PART.kicad_sym": SYMBOL_LIB})) == ("OK",)
+
+    assert (importer.DEST_PATH / "Snapeda.kicad_symdir" / "PART.kicad_sym").is_file()
+
+
+def test_symbol_folder_respects_overwrite(
+    importer: LibImporter, make_zip: MakeZip, symbol_folder: Path
+) -> None:
+    (symbol_folder / "PART.kicad_sym").write_text(SYMBOL_LIB.replace('"U"', '"old"'))
+    before = files(symbol_folder)
+    archive = make_zip({"PART.kicad_sym": SYMBOL_LIB})
+
+    importer.import_all(archive, overwrite_if_exists=False)
+    assert importer.lib_skipped
+    assert files(symbol_folder) == before
+
+    importer.import_all(archive, overwrite_if_exists=True)
+    assert b'"old"' not in files(symbol_folder)["PART.kicad_sym"]
+
+
+def test_derived_symbol_gets_its_own_file(
+    importer: LibImporter, make_zip: MakeZip, symbol_folder: Path
+) -> None:
+    assert importer.import_all(make_zip({"PART.kicad_sym": DERIVED_LIB})) == ("OK",)
+
+    saved = files(symbol_folder)
+    assert sorted(saved) == ["CHILD.kicad_sym", "OTHER.kicad_sym", "PART.kicad_sym"]
+    assert b'(extends "PART")' in saved["CHILD.kicad_sym"]
+
+
+def test_failed_import_restores_symbol_folder(
+    importer: LibImporter, make_zip: MakeZip, symbol_folder: Path
+) -> None:
+    (symbol_folder / "PART.kicad_sym").write_text(SYMBOL_LIB.replace('"U"', '"old"'))
+    before = files(symbol_folder)
+    (importer.DEST_PATH / "Snapeda.3dshapes").write_text("")
+
+    assert importer.import_all(make_zip({"PART.kicad_sym": DERIVED_LIB, "p.step": "x"})) is None
+
+    assert files(symbol_folder) == before
+
+
+@pytest.mark.parametrize("folder", [False, True])
+def test_import_works_without_kicad_cli(
+    importer: LibImporter, make_zip: MakeZip, monkeypatch: pytest.MonkeyPatch, folder: bool
+) -> None:
+    missing = KiCadImport.KicadCli()
+    missing.kicad_cmd = "kicad-cli-that-does-not-exist"
+    monkeypatch.setattr(KiCadImport, "cli", missing)
+    if folder:
+        (importer.DEST_PATH / "Snapeda.kicad_symdir").mkdir(parents=True)
+
+    assert importer.import_all(make_zip({"PART.kicad_sym": SYMBOL_LIB})) == ("OK",)
+
+
+def test_footprint_upgraded_to_unknown_format_is_kept_as_it_was(
+    importer: LibImporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Cli:
+        def exists(self) -> bool:
+            return True
+
+        def upgrade_footprint_lib(self, pretty_folder: str, force: bool) -> CommandResult:
+            for path in Path(pretty_folder).iterdir():
+                path.write_text(f"(kicad_footprint_lib (version 1)\n{path.read_text()})")
+            return CommandResult(True, "", "", 0)
+
+    monkeypatch.setattr(KiCadImport, "cli", Cli())
+    (tmp_path / "foo.kicad_mod").write_text(footprint("bar"))
+
+    temp_dir, extracted = importer.extract_footprint(tmp_path / "foo.kicad_mod")
+
+    assert (extracted.name, extracted.read_text()) == ("bar.kicad_mod", footprint("bar"))
+    shutil.rmtree(temp_dir)

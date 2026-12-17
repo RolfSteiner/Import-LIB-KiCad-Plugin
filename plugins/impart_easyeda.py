@@ -6,6 +6,7 @@ import gzip
 import logging
 import re
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -42,6 +43,18 @@ from easyeda2kicad.kicad.export_kicad_footprint import (  # noqa: E402
 )
 from easyeda2kicad.kicad.export_kicad_symbol import ExporterSymbolKicad  # noqa: E402
 
+try:
+    from .atomic_file import atomic_write
+    from .symbol_library import FILE_SUFFIX, SymbolFolder, find_symbol_library, read_library
+except ImportError:
+    from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
+    from symbol_library import (  # type: ignore[import-not-found,no-redef]
+        FILE_SUFFIX,
+        SymbolFolder,
+        find_symbol_library,
+        read_library,
+    )
+
 logger.info("Successfully imported easyeda2kicad modules")
 
 
@@ -75,7 +88,7 @@ class EasyEDAImporter:
         self.config.base_folder = Path(self.config.base_folder).expanduser()
         self.api = EasyedaApi()
 
-        self.symbol_lib_path = self.config.base_folder / f"{self.config.lib_name}.kicad_sym"
+        self.symbol_lib_path = find_symbol_library(self.config.base_folder, self.config.lib_name)
         self.footprint_dir = self.config.base_folder / f"{self.config.lib_name}.pretty"
         self.model_dir = self.config.base_folder / f"{self.config.lib_name}.3dshapes"
 
@@ -87,6 +100,24 @@ class EasyEDAImporter:
         self.footprint_dir.mkdir(exist_ok=True)
         self.model_dir.mkdir(exist_ok=True)
 
+    def _save_to_folder(self, exporter: ExporterSymbolKicad) -> str | None:
+        """Save the symbol to its own file; None if it exists and overwrite is disabled."""
+        folder = self.symbol_lib_path
+        folder.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_lib = Path(temp_dir) / f"symbol{FILE_SUFFIX}"
+            exporter.save_to_lib(
+                lib_path=str(temp_lib), footprint_lib_name=self.config.lib_name, overwrite=True
+            )
+            library = read_library(temp_lib)
+
+        changes = SymbolFolder(folder).changes(library, self.config.overwrite)
+        for path, content in changes.items():
+            data = content.encode("utf-8")
+            atomic_write(str(path), lambda tmp, data=data: Path(tmp).write_bytes(data))  # type: ignore[misc]
+        # The file of the symbol itself comes first
+        return f"{folder.name}/{next(iter(changes)).name}" if changes else None
+
     def _import_symbol(self, cad_data: dict[str, Any]) -> tuple[bool, str | None]:
         """Import symbol and return success status and component name."""
         try:
@@ -97,11 +128,18 @@ class EasyEDAImporter:
                 symbol=easyeda_symbol,
                 lib_path=str(self.symbol_lib_path),
             )
-            if not exporter.save_to_lib(
-                lib_path=str(self.symbol_lib_path),
-                footprint_lib_name=self.config.lib_name,
-                overwrite=self.config.overwrite,
-            ):
+            saved_to: str | None
+            if self.symbol_lib_path.suffix == FILE_SUFFIX:
+                saved = exporter.save_to_lib(
+                    lib_path=str(self.symbol_lib_path),
+                    footprint_lib_name=self.config.lib_name,
+                    overwrite=self.config.overwrite,
+                )
+                saved_to = self.symbol_lib_path.name if saved else None
+            else:
+                saved_to = self._save_to_folder(exporter)
+
+            if saved_to is None:
                 self._print(
                     f"Symbol '{component_name}' already exists in "
                     f"{self.symbol_lib_path.name} (overwrite disabled)."
@@ -112,7 +150,7 @@ class EasyEDAImporter:
                 self._print(
                     f"Imported {len(easyeda_symbol.sub_symbols)} sub-symbols for: {component_name}"
                 )
-            self._print(f"Saved symbol: {component_name} -> {self.symbol_lib_path.name}")
+            self._print(f"Saved symbol: {component_name} -> {saved_to}")
             return True, component_name
 
         except Exception as e:

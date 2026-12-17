@@ -38,9 +38,16 @@ except ImportError:
 try:
     from ..atomic_file import atomic_write
     from ..kicad_cli import KicadCli
+    from ..symbol_library import FILE_SUFFIX, SymbolFolder, find_symbol_library, read_library
 except ImportError:
     from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
     from kicad_cli import KicadCli  # type: ignore[import-not-found,no-redef]
+    from symbol_library import (  # type: ignore[import-not-found,no-redef]
+        FILE_SUFFIX,
+        SymbolFolder,
+        find_symbol_library,
+        read_library,
+    )
 
 try:
     cli: KicadCli | None = KicadCli()
@@ -48,6 +55,13 @@ try:
 except Exception as e:
     logger.error(f"Failed to initialize kicad_cli: {e}")
     cli = None
+
+
+def use_kicad_cli(path: str) -> None:
+    """Use this kicad-cli instead of the one found in the usual places."""
+    if cli is not None:
+        cli.kicad_cmd = path
+        logger.info(f"Using KiCad CLI: {path}")
 
 
 def find_in_zip(root: zipfile.Path, suffix: str) -> zipfile.Path | None:
@@ -270,7 +284,7 @@ class LibImporter:
                     new_path = extracted_path.with_suffix(".kicad_sym")
                     cli.upgrade_sym_lib(str(extracted_path), str(new_path))
                     if new_path.exists():
-                        symbol_lib = SymbolLib().from_file(str(new_path))
+                        symbol_lib = SymbolLib().from_file(str(new_path), encoding="utf-8")
                     else:
                         logger.error(f"Conversion failed for {extracted_path}")
                         raise ValueError(f"Failed to convert {extracted_path} to new KiCad format")
@@ -281,10 +295,10 @@ class LibImporter:
                 if cli is not None and cli.exists():
                     new_path = extracted_path
                     cli.upgrade_sym_lib(str(extracted_path), str(new_path))
-                    symbol_lib = SymbolLib().from_file(str(new_path))
+                    symbol_lib = SymbolLib().from_file(str(new_path), encoding="utf-8")
                 else:
                     logger.warning("KiCad CLI not available, loading file directly")
-                    symbol_lib = SymbolLib().from_file(str(extracted_path))
+                    symbol_lib = SymbolLib().from_file(str(extracted_path), encoding="utf-8")
 
             # Get the symbol name from the first symbol
             if not symbol_lib.symbols:
@@ -329,6 +343,10 @@ class LibImporter:
                         upgraded_file = temp_pretty / temp_file.name
 
                         if upgraded_file.exists():
+                            upgraded = upgraded_file.read_text(encoding="utf-8")
+                            if not self.footprint_parser.extract_footprint_name(upgraded):
+                                # KiCad 10.99 wraps the footprint in a kicad_footprint_lib
+                                raise ValueError("unknown format, keeping the original footprint")
                             temp_file = upgraded_file
                             logger.info(f"Successfully upgraded footprint: {temp_file.name}")
                         else:
@@ -441,6 +459,68 @@ class LibImporter:
         else:
             shutil.copyfile(model_path, dest)
 
+    @staticmethod
+    def _write_symbol_lib(symbol_lib: SymbolLib, path: str) -> None:
+        symbol_lib.to_file(path, encoding="utf-8")
+        if not SymbolLib().from_file(path, encoding="utf-8").symbols:
+            raise ValueError("Library verification failed: written library is empty")
+
+    @staticmethod
+    def _upgrade_symbol_lib(path: Path) -> None:
+        """Convert a library file to the current KiCad format, if KiCad CLI is available."""
+        if cli is None or not cli.exists():
+            logger.warning(f"KiCad CLI not available, {path.name} keeps its format")
+            return
+        result = cli.upgrade_sym_lib(str(path), str(path))
+        if not result.success:
+            raise ValueError(f"Updating {path} failed: {result.message} details: {result.stderr}")
+
+    def _save_symbol(
+        self,
+        symbol_lib: SymbolLib,
+        symbol_name: str,
+        library: Path,
+        overwrite: bool,
+        backups: dict[Path, Path | None],
+    ) -> str | None:
+        """Save symbols to `library`. Returns "added" or "updated", None if it was skipped."""
+        if library.suffix == FILE_SUFFIX:
+            existing_lib = (
+                SymbolLib().from_file(str(library), encoding="utf-8")
+                if library.exists()
+                else SymbolLib()
+            )
+            symbol_exists = symbol_name in [s.entryName for s in existing_lib.symbols]
+            if symbol_exists and not overwrite:
+                return None
+            existing_lib.symbols = [
+                s for s in existing_lib.symbols if s.entryName != symbol_name
+            ] + symbol_lib.symbols
+
+            self._prepare_target(library, backups)
+            atomic_write(str(library), lambda tmp: self._write_symbol_lib(existing_lib, tmp))
+            self._upgrade_symbol_lib(library)
+        else:
+            symbol_folder = SymbolFolder(library)
+            symbol_exists = symbol_name in symbol_folder
+            if symbol_exists and not overwrite:
+                return None
+
+            new_lib = SymbolLib()
+            new_lib.symbols = symbol_lib.symbols
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_lib = Path(temp_dir) / f"symbols{FILE_SUFFIX}"
+                self._write_symbol_lib(new_lib, str(temp_lib))
+                self._upgrade_symbol_lib(temp_lib)
+                content = read_library(temp_lib)
+
+            for path, text in symbol_folder.changes(content, overwrite).items():
+                data = text.encode("utf-8")
+                self._prepare_target(path, backups)
+                atomic_write(str(path), lambda tmp, data=data: Path(tmp).write_bytes(data))  # type: ignore[misc]
+
+        return "updated" if symbol_exists else "added"
+
     def save_to_library(
         self,
         symbol_lib: SymbolLib | None,
@@ -462,43 +542,16 @@ class LibImporter:
 
         try:
             if symbol_lib:
-                lib_file_path = self.DEST_PATH / f"{lib_name}.kicad_sym"
-                existing_lib = (
-                    SymbolLib().from_file(str(lib_file_path))
-                    if lib_file_path.exists()
-                    else SymbolLib()
+                library = find_symbol_library(self.DEST_PATH, lib_name)
+                action = self._save_symbol(
+                    symbol_lib, symbol_name, library, overwrite_if_exists, backups
                 )
-                symbol_exists = symbol_name in [s.entryName for s in existing_lib.symbols]
-
-                if symbol_exists and not overwrite_if_exists:
+                if action is None:
                     self.print(f"Symbol {symbol_name} already exists in library. Skipping.")
                     self.lib_skipped = True
                 else:
-                    existing_lib.symbols = [
-                        s for s in existing_lib.symbols if s.entryName != symbol_name
-                    ] + symbol_lib.symbols
-                    action = "updated" if symbol_exists else "added"
-
-                    def write_verified(tmp_path: str) -> None:
-                        existing_lib.to_file(tmp_path)
-                        if not SymbolLib().from_file(tmp_path).symbols:
-                            raise ValueError(
-                                "Library verification failed: written library is empty"
-                            )
-
-                    self._prepare_target(lib_file_path, backups)
-                    atomic_write(str(lib_file_path), write_verified)
-
-                    if cli is not None:
-                        result = cli.upgrade_sym_lib(str(lib_file_path), str(lib_file_path))
-                        if not result.success:
-                            raise ValueError(
-                                f"Updating {lib_file_path} failed: {result.message} "
-                                + f"details: {result.stderr}"
-                            )
-
                     success_items.append(f"{action} symbol {symbol_name}")
-                    self.print(f"{action.capitalize()} symbol {symbol_name} in library")
+                    self.print(f"{action.capitalize()} symbol {symbol_name} in {library.name}")
 
             model_file: Path | None = None
             if model_path:

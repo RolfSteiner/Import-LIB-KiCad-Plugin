@@ -18,8 +18,14 @@ from kiutils.libraries import Library, LibTable  # noqa: E402
 
 try:
     from ..atomic_file import atomic_write
+    from ..symbol_library import FILE_SUFFIX, FOLDER_SUFFIX, find_symbol_library
 except ImportError:
     from atomic_file import atomic_write  # type: ignore[import-not-found,no-redef]
+    from symbol_library import (  # type: ignore[import-not-found,no-redef]
+        FILE_SUFFIX,
+        FOLDER_SUFFIX,
+        find_symbol_library,
+    )
 
 README_SETUP_URL = (
     "github.com/Steffen-W/Import-LIB-KiCad-Plugin#including-the-imported-libraries-in-kicad"
@@ -313,15 +319,26 @@ _Tables = list[tuple[KiCad_Settings, list[Library]]]
 
 def _check_symbols(lib_name: str, dest: Path, prefix: str, tables: _Tables) -> MissingLibrary | str:
     variants = (f"{lib_name}{suffix}" for suffix in ("", "_kicad_sym", "_old_lib"))
-    stem = next((v for v in variants if (dest / f"{v}.kicad_sym").is_file()), None)
-    if stem is None:
+    library = next(
+        (path for path in (find_symbol_library(dest, v) for v in variants) if path.exists()), None
+    )
+    if library is None:
+        return ""
+    if any(s.points_to(lib.uri, library) for s, libs in tables for lib in libs):
         return ""
 
-    file_name = f"{stem}.kicad_sym"
-    if any(s.points_to(lib.uri, dest / file_name) for s, libs in tables for lib in libs):
-        return ""
-
-    uri = f"{prefix}/{file_name}"
+    stem = library.stem
+    uri = f"{prefix}/{library.name}"
+    if library.suffix == FOLDER_SUFFIX:
+        old_file = library.with_suffix(FILE_SUFFIX)
+        settings, libs = tables[0]
+        for lib in libs:
+            if settings.points_to(lib.uri, old_file):
+                return (
+                    f"\n{lib.name} in the Symbol Libraries still points to the single file "
+                    f"'{lib.uri}'.\nImported symbols are in the folder '{uri}'. "
+                    "Please change the path of the entry."
+                )
     taken = {lib.name for lib in tables[0][1]}
     name = next((n for n in (lib_name, stem) if n not in taken), None)
     if name is None:
